@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Page annotate",
+    "description": "Annotate websites directly inside DSH's own Browser tab. A slim “批注” handle sits on the right edge of the page (Alt+A toggles it); click it, then click any element to write a note. The card also edits the element's text color, background, opacity, font, size and weight live.\n\nAnnotations are saved on this machine, so switching pages, reloading and restarting DSH do not lose them; click any row in the list to edit the note, adjust its styles, or delete it.\n\nPress “添加到对话” to attach the list as chips under the composer (edit, delete or detach each one). Nothing is pasted into the input; add your own instruction and send, and the annotations travel with that message invisibly. The attachment clears after the turn.\n\nLimits: only pages inside DSH's Browser tabs (Desktop); one list covers every page."
+  }
+}

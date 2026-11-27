@@ -1,0 +1,58 @@
+{
+  "name": "@local/dsh-web-annotate",
+  "version": "1.0.0",
+  "description": "在 DSH 自带的浏览器里批注网页元素：自动生成带红框整页截图的单文件报告，批注随会话交给 AI。",
+  "type": "module",
+  "license": "MIT",
+  "author": "oooO0O0O0O0ooo",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "annotation",
+    "web-annotate",
+    "ui-review"
+  ],
+  "homepage": "https://github.com/oooO0O0O0O0ooo/dsh-web-annotate#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oooO0O0O0O0ooo/dsh-web-annotate.git"
+  },
+  "bugs": {
+    "url": "https://github.com/oooO0O0O0O0ooo/dsh-web-annotate/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "overlay.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.2-rc.3"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

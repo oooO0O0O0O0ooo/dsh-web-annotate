@@ -1,0 +1,6 @@
+# Bundle patch for the Web Annotate plugin: inserts its Host row into the
+# profile roster. The Client half is declared through `dsh.client` in
+# package.json and served from the same package.
+- insert:
+    - id: web-annotate
+      name: '@local/dsh-web-annotate'
