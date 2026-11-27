@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const API = '/api/dsh-web-annotate';
-    const OVERLAY_VERSION = 12;
+    const OVERLAY_VERSION = 15;
 
     async function fetchJson(path, options) {
       const response = await fetch(API + path, options);
@@ -252,8 +252,8 @@ ${script}
       const healthTimer = window.setInterval(health, 3000);
       const drainTimer = window.setInterval(drain, 200);
       watcherInject = inject;
-      console.info('[web-annotate] watching for DSH Browser webviews (v12)');
-      diag('watcher v12 started');
+      console.info('[web-annotate] watching for DSH Browser webviews (v15)');
+      diag('watcher v15 started');
       return () => {
         if (watcherInject === inject) watcherInject = null;
         observer.disconnect();
@@ -314,33 +314,6 @@ ${script}
         '.dwa-row-edit{background:var(--dsw-alias-bg-layer-2,#f7f8fa)}',
         '.dwa-edit{flex:1;min-width:0;height:24px;padding:0 8px;border:1px solid var(--dsw-alias-brand-primary,#3b82f6);border-radius:5px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1d2129);font-family:inherit;font-size:12px;outline:none;box-shadow:0 0 0 2px rgba(59,130,246,.14)}',
       ].join('\n');
-    }
-
-    /** One-line marker written into the composer; the table lives in the bar. */
-    function buildAnnotationBlock(annotations, origin) {
-      const notes = (annotations || []).filter((item) => typeof item.comment === 'string' && item.comment.trim() !== '');
-      if (notes.length === 0) return '';
-      const base = typeof origin === 'string' && /^https?:\/\//.test(origin) ? origin : '';
-      const link = base === '' ? '' : ` 文件：${base}/file`;
-      return `📎 网页批注 ${notes.length} 条${link}\n`;
-    }
-
-    /** Locate the annotation marker inside the composer text, if present. */
-    function findAnnotationBlock(text) {
-      const lines = String(text || '').split('\n');
-      const start = lines.findIndex((line) => {
-        const trimmed = line.trim();
-        return trimmed.startsWith('📎 网页批注') || trimmed.startsWith('【网页批注');
-      });
-      if (start < 0) return null;
-      let end = start + 1;
-      while (end < lines.length) {
-        const line = lines[end].trim();
-        if (line === '') break;
-        if (!/^(?:[①-⑳]|\d+[.、])/.test(line)) break;
-        end += 1;
-      }
-      return { start, end, block: lines.slice(start, end).join('\n') };
     }
 
     /** Locate our quoted file block inside the composer text, if present. */
@@ -624,6 +597,92 @@ ${script}
       }, [inputActions]);
 
       return null;
+    }
+
+    /** Frame-wide button pinned over the Browser toolbar (never over the page). */
+    function ToolbarLauncher() {
+      const [box, setBox] = React.useState(null);
+      const [count, setCount] = React.useState(0);
+      React.useEffect(() => {
+        let alive = true;
+        const update = () => {
+          if (!alive) return;
+          let target = null;
+          for (const webview of browserWebviews()) {
+            const rect = safeCall(() => webview.getBoundingClientRect(), null);
+            if (rect && rect.width > 120 && rect.height > 120) {
+              target = rect;
+              break;
+            }
+          }
+          if (target === null || target.top < 36) {
+            setBox(null);
+          } else {
+            setBox({
+              left: Math.max(0, Math.round(target.right - 122)),
+              top: Math.max(0, Math.round(target.top - 33)),
+            });
+          }
+          fetchJson('/state').then((next) => {
+            if (alive && next && Array.isArray(next.annotations)) {
+              setCount(next.annotations.filter((item) => typeof item.comment === 'string' && item.comment.trim() !== '').length);
+            }
+          }).catch(() => {});
+        };
+        update();
+        const timer = setInterval(update, 600);
+        window.addEventListener('resize', update);
+        return () => {
+          alive = false;
+          clearInterval(timer);
+          window.removeEventListener('resize', update);
+        };
+      }, []);
+      if (box === null) return null;
+      const start = () => {
+        for (const webview of browserWebviews()) {
+          try {
+            webview.executeJavaScript(
+              'window.__dshAnnotate && window.__dshAnnotate.enter ? window.__dshAnnotate.enter() : false',
+              true,
+            );
+          } catch {}
+        }
+        diag('toolbar launcher: enter');
+      };
+      return h('div', {
+        style: {
+          position: 'fixed',
+          left: `${box.left}px`,
+          top: `${box.top}px`,
+          zIndex: 2147483000,
+          pointerEvents: 'auto',
+        },
+      }, h('button', {
+        type: 'button',
+        title: '在右侧浏览器页面进入批注模式',
+        onClick: start,
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '6px',
+          height: '26px',
+          padding: '0 10px',
+          border: '0',
+          borderRadius: '6px',
+          background: '#3b82f6',
+          color: '#fff',
+          fontFamily: 'inherit',
+          fontSize: '12px',
+          fontWeight: '600',
+          cursor: 'pointer',
+          boxShadow: '0 2px 8px rgba(37,99,235,.35)',
+        },
+      }, [
+        h('span', { key: 'i', style: { fontSize: '13px', lineHeight: '1' } }, '✎'),
+        h('span', { key: 't' }, '批注'),
+        count > 0 ? h('span', { key: 'n', style: { opacity: 0.85 } }, String(count)) : null,
+      ]));
     }
 
     return {

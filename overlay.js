@@ -1,4 +1,4 @@
-/**
+﻿/**
  * The in-page annotation overlay.
  *
  * Injected by the Host into every document of a DSH Browser page. It draws a
@@ -14,7 +14,7 @@
   'use strict';
 
   var CONFIG = window.__dshAnnotateConfig || {};
-  var OVERLAY_VERSION = 12;
+  var OVERLAY_VERSION = 15;
 
   if (window.__dshAnnotate && typeof window.__dshAnnotate.ingest === 'function') {
     if (typeof window.__dshAnnotate.configure === 'function') {
@@ -240,12 +240,10 @@
       ':host{all:initial}',
       '*{box-sizing:border-box}',
       '.layer{position:fixed;inset:0;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;line-height:1.45;color:#1d2129}',
-      '.handle{position:fixed;right:0;top:42%;width:10px;height:86px;border-radius:9px 0 0 9px;background:linear-gradient(180deg,#60a5fa,#2563eb);box-shadow:-4px 0 14px rgba(15,23,42,.18);cursor:pointer;pointer-events:auto;display:flex;align-items:center;justify-content:center;overflow:hidden;opacity:.55;transition:width .16s ease,opacity .16s ease}',
-      '.handle:hover{width:36px;opacity:1}',
-      '.handle .glyph{color:#fff;font-size:12px;line-height:1;transform:rotate(90deg)}',
-      '.handle .label{display:none;color:#fff;font-size:12px;letter-spacing:.08em;writing-mode:vertical-rl}',
-      '.handle:hover .glyph{display:none}',
-      '.handle:hover .label{display:block}',
+      '.handle{position:fixed;right:0;top:38%;width:26px;height:104px;border-radius:10px 0 0 10px;background:linear-gradient(180deg,#60a5fa,#2563eb);box-shadow:-4px 0 14px rgba(15,23,42,.2);cursor:pointer;pointer-events:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;opacity:1;z-index:2147483000;transition:width .16s ease}',
+      '.handle:hover{width:34px}',
+      '.handle .glyph{color:#fff;font-size:14px;line-height:1}',
+      '.handle .label{display:block;color:#fff;font-size:12px;font-weight:600;letter-spacing:.08em;writing-mode:vertical-rl}',
       '.bar{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;height:36px;padding:0 8px 0 14px;border-radius:10px;background:rgba(255,255,255,.97);border:1px solid rgba(0,0,0,.08);box-shadow:0 8px 24px rgba(15,23,42,.16);pointer-events:auto;white-space:nowrap;z-index:4}',
       '.bar .dot{width:7px;height:7px;border-radius:50%;background:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.18)}',
       '.bar .title{font-weight:600}',
@@ -1031,6 +1029,7 @@
     quiet: quiet,
     highlight: highlight,
     clearHighlight: clearHighlight,
+    enter: function () { setMode(true); return true; },
   };
 
   function install() {

@@ -19,7 +19,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 export const name = 'web-annotate';
@@ -34,10 +34,6 @@ const ATTACH_PATH = `${API}/attach`;
 const DETACH_PATH = `${API}/detach`;
 const COMMENT_PATH = `${API}/comment`;
 const DIAG_PATH = `${API}/diag`;
-const VIEW_PATH = '/wa';
-const EXPORT_PATH = `${API}/export-file`;
-const FILE_PATH = `${API}/file`;
-const FILE_INLINE_PATH = `${API}/file-inline`;
 const OPEN_PATH = `${API}/open-folder`;
 const SHOT_PATH = `${API}/shot`;
 const EXPORT_DIR = process.env.DSH_ANNOTATE_EXPORT_DIR
@@ -362,33 +358,6 @@ class AnnotateStore {
     return file;
   }
 
-  /** Markdown with images embedded as data URIs (for a self-contained file upload). */
-  inlineMarkdown() {
-    const notes = textAnnotations(this.annotations);
-    const lines = ['# 网页批注', '', `生成时间：${new Date().toLocaleString('zh-CN')}`, '', '> 截图说明：整页视口截图，红框标出标注位置。', ''];
-    notes.forEach((item, index) => {
-      const label = [item.tag || '', item.idAttr ? `#${item.idAttr}` : '',
-        Array.isArray(item.classes) && item.classes.length > 0 ? `.${item.classes[0]}` : ''].join('');
-      lines.push(`## ${index + 1}. ${label}`, '');
-      if (item.url) lines.push(`- 页面：${item.url}`);
-      if (item.selector) lines.push('- 位置：' + '`' + item.selector + '`');
-      if (item.rect) lines.push(`- 坐标：x=${Math.round(item.rect.x)} y=${Math.round(item.rect.y)} ${Math.round(item.rect.w)}×${Math.round(item.rect.h)}`);
-      if (item.text) lines.push(`- 文本：${item.text}`);
-      lines.push(`- 批注：${item.comment.trim()}`, '');
-      if (item.shot) {
-        try {
-          const base64 = readFileSync(join(storeDir, item.shot)).toString('base64');
-          lines.push(`![批注 ${index + 1}](data:image/png;base64,${base64})`, '');
-        } catch {
-          lines.push('（截图文件缺失）', '');
-        }
-      } else {
-        lines.push('（截图未生成）', '');
-      }
-    });
-    return lines.join('\n');
-  }
-
   /** Self-contained HTML report: text + full-page screenshots in one file. */
   buildHtmlReport() {
     const escape = (value) => String(value == null ? '' : value)
@@ -525,45 +494,6 @@ export function apply(ctx) {
     },
     {
       kind: 'exact',
-      path: FILE_INLINE_PATH,
-      handler: (req, res) => {
-        if (!isLoopbackRequest(req)) {
-          writeJson(res, 403, { error: 'forbidden: loopback-only' });
-          return;
-        }
-        res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(store.inlineMarkdown());
-      },
-    },
-    {
-      kind: 'exact',
-      path: FILE_PATH,
-      handler: (req, res) => {
-        if (!isLoopbackRequest(req)) {
-          writeJson(res, 403, { error: 'forbidden: loopback-only' });
-          return;
-        }
-        const file = store.lastExport;
-        if (typeof file !== 'string' || file === '') {
-          writeJson(res, 404, { error: 'no export yet' });
-          return;
-        }
-        try {
-          const data = readFileSync(file);
-          const isHtml = file.toLowerCase().endsWith('.html');
-          res.writeHead(200, {
-            'content-type': isHtml ? 'text/html; charset=utf-8' : 'text/markdown; charset=utf-8',
-            'content-disposition': `inline; filename="${encodeURIComponent(basename(file))}"`,
-            'cache-control': 'no-store',
-          });
-          res.end(data);
-        } catch {
-          writeJson(res, 404, { error: 'export file missing' });
-        }
-      },
-    },
-    {
-      kind: 'exact',
       path: SHOT_PATH,
       handler: (req, res) => {
         if (!isLoopbackRequest(req)) {
@@ -594,91 +524,6 @@ export function apply(ctx) {
             writeJson(res, 200, { ok: true, shot: `shots/${name}` });
           })
           .catch(() => writeJson(res, 400, { error: 'bad request' }));
-      },
-    },
-    {
-      kind: 'exact',
-      path: EXPORT_PATH,
-      handler: (req, res) => {
-        if (!isLoopbackRequest(req)) {
-          writeJson(res, 403, { error: 'forbidden: loopback-only' });
-          return;
-        }
-        if (req.method !== 'POST') {
-          writeJson(res, 405, { error: `method not allowed: ${req.method}` });
-          return;
-        }
-        readJsonBody(req)
-          .then((body) => {
-            const images = Array.isArray(body.images) ? body.images : [];
-            const markdown = typeof body.markdown === 'string' ? body.markdown : '';
-            mkdirSync(join(EXPORT_DIR, 'images'), { recursive: true });
-            let saved = 0;
-            for (const image of images) {
-              if (!image || typeof image.name !== 'string' || typeof image.data !== 'string') continue;
-              if (!/^[\w.-]+\.png$/.test(image.name)) continue;
-              writeFileSync(join(EXPORT_DIR, 'images', image.name), Buffer.from(image.data, 'base64'));
-              saved += 1;
-            }
-            const now = new Date();
-            const pad = (value) => String(value).padStart(2, '0');
-            const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-            const file = join(EXPORT_DIR, `网页批注-${stamp}.md`);
-            writeFileSync(file, markdown, 'utf8');
-            writeJson(res, 200, { dir: EXPORT_DIR, file, images: saved });
-          })
-          .catch(() => writeJson(res, 400, { error: 'bad request' }));
-      },
-    },
-    {
-      kind: 'exact',
-      path: VIEW_PATH,
-      handler: (req, res) => {
-        if (!isLoopbackRequest(req)) {
-          writeJson(res, 403, { error: 'forbidden: loopback-only' });
-          return;
-        }
-        const html = [
-          '<!doctype html>',
-          '<html lang="zh-CN"><head><meta charset="utf-8">',
-          '<meta name="viewport" content="width=device-width, initial-scale=1">',
-          '<title>网页批注</title>',
-          '<style>',
-          'body{margin:0;background:#f7f8fa;color:#1d2129;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}',
-          '.wrap{max-width:860px;margin:0 auto;padding:28px 20px 48px}',
-          'h1{font-size:20px;margin:0 0 4px}',
-          '.meta{color:#86909c;font-size:12px;margin-bottom:18px}',
-          '.card{background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:12px;overflow:hidden}',
-          '.row{display:flex;gap:12px;padding:14px 16px;border-top:1px solid rgba(0,0,0,.06)}',
-          '.row:first-child{border-top:0}',
-          '.num{flex:0 0 auto;width:22px;height:22px;border-radius:50%;background:#3b82f6;color:#fff;font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center;margin-top:2px}',
-          '.body{min-width:0;flex:1}',
-          '.el{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#2f74e0;word-break:break-all}',
-          '.text{color:#86909c;font-family:inherit}',
-          '.comment{margin-top:4px;font-size:14px;color:#1d2129;white-space:pre-wrap}',
-          '.sel{margin-top:4px;font-size:11px;color:#a9aeb8;word-break:break-all}',
-          '.empty{padding:40px;text-align:center;color:#86909c}',
-          '</style></head><body><div class="wrap">',
-          '<h1>网页批注</h1><div class="meta" id="meta">加载中…</div>',
-          '<div class="card" id="list"></div>',
-          '</div><script>',
-          'function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;"}[c];});}',
-          'fetch("/api/dsh-web-annotate/state").then(function(r){return r.json();}).then(function(data){',
-          '  var notes=(data.annotations||[]).filter(function(a){return (a.comment||"").trim()!=="";});',
-          '  document.getElementById("meta").textContent="共 "+notes.length+" 条批注";',
-          '  var list=document.getElementById("list");',
-          '  if(!notes.length){list.innerHTML=\'<div class="empty">还没有批注</div>\';return;}',
-          '  notes.forEach(function(a,i){',
-          '    var label=(a.tag||"")+(a.idAttr?"#"+a.idAttr:"")+((a.classes&&a.classes[0])?"."+a.classes[0]:"");',
-          '    var row=document.createElement("div");row.className="row";',
-          '    row.innerHTML=\'<div class="num">\'+(i+1)+\'</div><div class="body"><div class="el">\'+esc(label)+\' <span class="text">\'+esc(a.text||"")+\'</span></div><div class="comment">\'+esc(a.comment||"")+\'</div><div class="sel">\'+esc(a.selector||"")+\'</div></div>\';',
-          '    list.appendChild(row);',
-          '  });',
-          '}).catch(function(){document.getElementById("meta").textContent="读取失败";});',
-          '</script></body></html>',
-        ].join('\n');
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(html);
       },
     },
     {
