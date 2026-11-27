@@ -14,7 +14,7 @@
   'use strict';
 
   var CONFIG = window.__dshAnnotateConfig || {};
-  var OVERLAY_VERSION = 15;
+  var OVERLAY_VERSION = 16;
 
   if (window.__dshAnnotate && typeof window.__dshAnnotate.ingest === 'function') {
     if (typeof window.__dshAnnotate.configure === 'function') {
@@ -1034,6 +1034,8 @@
 
   function install() {
     try {
+      if (/(^|\.)deepseek\.com$/i.test(location.hostname)) return;
+      if (location.protocol === 'dsh-app:') return;
       if (document.getElementById(HOST_ID)) return;
       if (!document.documentElement) return;
       build();

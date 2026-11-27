@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.0.2 — 2026-11-27
+
+- 修复批注浮层误注入 DSH 自有页面的问题：DeepSeek Chat 等依赖浏览器组件的页面不再出现「批注」入口
+- 注入前要求 webview 已有明确的 http/https 地址；地址为空时不注入
+- 排除 `deepseek.com` 全站与 DSH 自身的 HTTP origin；健康检查会清除已误注入的浮层
+- overlay 自身增加保护：在 `deepseek.com` 页面和应用内部协议页面拒绝安装
+
 ## 1.0.1 — 2026-11-27
 
 - 移除未使用的本机下载接口：`/api/dsh-web-annotate/file`、`/file-inline`、`/export-file`、`/wa`

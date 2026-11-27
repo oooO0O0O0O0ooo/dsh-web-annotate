@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Client half of the Web Annotate bundle.
  *
  * Three jobs:
@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const API = '/api/dsh-web-annotate';
-    const OVERLAY_VERSION = 15;
+    const OVERLAY_VERSION = 16;
 
     async function fetchJson(path, options) {
       const response = await fetch(API + path, options);
@@ -61,6 +61,22 @@ window.__ModuleLoader__.load({
       try { return fn(); } catch { return fallback; }
     }
 
+    let dshOrigin = '';
+
+    /** Only real web pages are annotatable; DSH's own pages and DeepSeek Chat are not. */
+    function shouldSkipUrl(raw) {
+      if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return true;
+      try {
+        const parsed = new URL(raw);
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'deepseek.com' || host.endsWith('.deepseek.com')) return true;
+        if (dshOrigin !== '' && parsed.origin === dshOrigin) return true;
+        return false;
+      } catch {
+        return true;
+      }
+    }
+
     /**
      * Only the right-sidebar Browser owns webviews we may annotate: its carrier
      * marks them with `data-sidebar-browser-frame="webview"`. Other webviews in
@@ -70,11 +86,7 @@ window.__ModuleLoader__.load({
       try {
         return Array.from(document.querySelectorAll('webview[data-sidebar-browser-frame="webview"]')).filter((webview) => {
           const url = safeCall(() => webview.getURL(), '') || '';
-          try {
-            const host = new URL(url).hostname.toLowerCase();
-            if (host === 'chat.deepseek.com') return false;
-          } catch {}
-          return true;
+          return !shouldSkipUrl(url);
         });
       } catch {
         return [];
@@ -236,7 +248,27 @@ ${script}
         for (const [webview, annotation] of pendingShots) await captureShot(webview, annotation);
       };
 
+      const refreshOrigin = async () => {
+        try {
+          const snapshot = await fetchJson('/state');
+          if (snapshot && typeof snapshot.origin === 'string' && /^https?:\/\//.test(snapshot.origin)) {
+            dshOrigin = snapshot.origin;
+          }
+        } catch {}
+      };
+
       const health = async () => {
+        // Remove overlays that slipped into DSH's own pages or DeepSeek Chat.
+        for (const webview of document.querySelectorAll('webview')) {
+          const url = safeCall(() => webview.getURL(), '') || '';
+          if (!shouldSkipUrl(url)) continue;
+          try {
+            await webview.executeJavaScript(
+              '(() => { const h = document.getElementById("__dsh_annotate_host__"); if (h) h.remove(); try { window.__dshAnnotate = undefined; } catch (error) {} return true; })()',
+              true,
+            );
+          } catch {}
+        }
         for (const webview of browserWebviews()) {
           try {
             const version = await webview.executeJavaScript('window.__dshAnnotate ? window.__dshAnnotate.version : 0', true);
@@ -245,21 +277,24 @@ ${script}
         }
       };
 
+      refreshOrigin();
       scan();
       const observer = new MutationObserver(scan);
       observer.observe(document.documentElement, { childList: true, subtree: true });
       const interval = window.setInterval(scan, 2000);
       const healthTimer = window.setInterval(health, 3000);
       const drainTimer = window.setInterval(drain, 200);
+      const originTimer = window.setInterval(refreshOrigin, 10000);
       watcherInject = inject;
-      console.info('[web-annotate] watching for DSH Browser webviews (v15)');
-      diag('watcher v15 started');
+      console.info('[web-annotate] watching for DSH Browser webviews (v16)');
+      diag('watcher v16 started');
       return () => {
         if (watcherInject === inject) watcherInject = null;
         observer.disconnect();
         window.clearInterval(interval);
         window.clearInterval(healthTimer);
         window.clearInterval(drainTimer);
+        window.clearInterval(originTimer);
         if (timer) window.clearTimeout(timer);
       };
     }
