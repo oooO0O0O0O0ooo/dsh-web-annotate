@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-web-annotate",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "在 DSH 自带的浏览器里批注网页元素：自动生成带红框整页截图的单文件报告，批注随会话交给 AI。",
   "type": "module",
   "license": "MIT",
@@ -36,7 +36,6 @@
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
-    "docs",
     "icon.svg"
   ],
   "dsh": {

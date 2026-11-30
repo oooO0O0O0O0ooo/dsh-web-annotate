@@ -16,14 +16,27 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const API = '/api/dsh-web-annotate';
-    const OVERLAY_VERSION = 16;
+    const OVERLAY_VERSION = 39;
 
     async function fetchJson(path, options) {
-      const response = await fetch(API + path, options);
-      let payload = null;
-      try { payload = await response.json(); } catch {}
-      if (!response.ok) throw new Error(payload && payload.error ? payload.error : `HTTP ${response.status}`);
-      return payload;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, 8000) : 0;
+      try {
+        const response = await fetch(API + path, { ...(options || {}), signal: controller ? controller.signal : undefined });
+        let payload = null;
+        try { payload = await response.json(); } catch {}
+        if (!response.ok) throw new Error(payload && payload.error ? payload.error : `HTTP ${response.status}`);
+        return payload;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    function withTimeout(promise, ms, label) {
+      return Promise.race([
+        promise,
+        new Promise((resolve, reject) => setTimeout(() => reject(new Error(`timeout ${label || ''}`)), ms)),
+      ]);
     }
 
     async function post(path, body) {
@@ -94,21 +107,34 @@ window.__ModuleLoader__.load({
     }
 
     async function diag(detail) {
-      try {
-        await fetch(`${API}/diag`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ source: 'client', detail: `${ownerId} ${detail}` }),
-        });
-      } catch {}
+      try { console.info('[web-annotate]', `${ownerId} ${detail}`); } catch {}
     }
 
     function startWatcher() {
       const hooked = new WeakSet();
+      const loading = new WeakSet();
+
+      const waitForLoad = (webview, ms) => new Promise((resolve) => {
+        if (!loading.has(webview)) { resolve(); return; }
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          try { clearTimeout(timer); } catch {}
+          try { webview.removeEventListener('did-stop-loading', finish); } catch {}
+          try { webview.removeEventListener('did-fail-load', finish); } catch {}
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        try { webview.addEventListener('did-stop-loading', finish); } catch { finish(); }
+        try { webview.addEventListener('did-fail-load', finish); } catch {}
+      });
+
       const injecting = new WeakSet();
       const lastAttempt = new WeakMap();
       let scanning = false;
       let timer = 0;
+      let pendingClear = false;
 
       const inject = async (webview, reason) => {
         if (injecting.has(webview)) return;
@@ -134,7 +160,7 @@ window.__ModuleLoader__.load({
 ${script}
   return 'installed';
 })();`;
-          const result = await webview.executeJavaScript(code, true);
+          const result = await withTimeout(webview.executeJavaScript(code, true), 5000, 'inject');
           console.info(`[web-annotate] ${reason} inject ${url || '(empty url)'} -> ${result} (${config.annotations.length})`);
           diag(`${reason} inject ${url || '(empty)'} -> ${result} count=${config.annotations.length}`);
         } catch (error) {
@@ -151,6 +177,9 @@ ${script}
         hooked.add(webview);
         const re = () => inject(webview, 'event');
         try {
+          webview.addEventListener('did-start-loading', () => { loading.add(webview); });
+          webview.addEventListener('did-stop-loading', () => { loading.delete(webview); });
+          webview.addEventListener('did-fail-load', () => { loading.delete(webview); });
           for (const name of ['dom-ready', 'did-navigate', 'did-navigate-in-page', 'did-stop-loading', 'did-frame-finish-load']) {
             webview.addEventListener(name, re);
           }
@@ -164,13 +193,21 @@ ${script}
         timer = window.setTimeout(() => {
           scanning = false;
           try {
-            for (const webview of browserWebviews()) hook(webview);
+            const views = browserWebviews();
+            if (pendingClear && views.length > 0) {
+              pendingClear = false;
+              for (const webview of views) {
+                try { webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.reset && window.__dshAnnotate.reset()', true); } catch {}
+              }
+            }
+            for (const webview of views) hook(webview);
           } catch {}
         }, 30);
       };
 
       const outbox = [];
       let flushing = false;
+      let draining = false;
 
       const flush = async () => {
         if (flushing || outbox.length === 0) return;
@@ -193,24 +230,57 @@ ${script}
       };
 
       const shotDone = new Set();
+      const capturing = new Set();
+      let exportTimer = 0;
+      let captureChain = Promise.resolve();
+
+      /** One capture at a time: overlapping highlights produced mixed screenshots. */
+      const serializeCapture = (fn) => {
+        const next = captureChain.then(fn, fn);
+        captureChain = next.catch(() => {});
+        return next;
+      };
+
+      /** Write one report for a burst of after-shots instead of one per annotation. */
+      const scheduleExport = () => {
+        if (exportTimer) clearTimeout(exportTimer);
+        exportTimer = setTimeout(async () => {
+          exportTimer = 0;
+          try {
+            await fetchJson('/export-report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+            for (const webview of browserWebviews()) {
+              try {
+                await webview.executeJavaScript(
+                  'window.__dshAnnotate && window.__dshAnnotate.notify && window.__dshAnnotate.notify("前后对比已更新")',
+                  true,
+                );
+              } catch {}
+            }
+          } catch {}
+        }, 900);
+      };
 
       /** Capture the annotated element right after the page saves it. */
-      const captureShot = async (webview, annotation) => {
+      const runCaptureShot = async (webview, annotation) => {
         if (!annotation || typeof annotation.id !== 'string' || shotDone.has(annotation.id)) return;
         shotDone.add(annotation.id);
         try {
-          const rect = await webview.executeJavaScript(
+          await withTimeout(waitForLoad(webview, 8000), 8500, 'before-shot-load');
+          const rect = await withTimeout(webview.executeJavaScript(
             `window.__dshAnnotate && window.__dshAnnotate.highlight ? window.__dshAnnotate.highlight(${JSON.stringify(annotation.id)}) : false`,
             true,
-          );
+          ), 4000, 'highlight');
           if (rect !== true || typeof webview.capturePage !== 'function') return;
-          await webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.quiet && window.__dshAnnotate.quiet(true)');
+          await withTimeout(webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.quiet && window.__dshAnnotate.quiet(true)'), 2000, 'quiet');
+          // Let the compositor paint the hidden overlay before grabbing the frame;
+          // capturing immediately can return the previous frame with the panel in it.
+          await new Promise((resolve) => setTimeout(resolve, 180));
           let image = null;
           try {
-            image = await webview.capturePage();
+            image = await withTimeout(webview.capturePage(), 8000, 'capturePage');
           } finally {
-            await webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.quiet && window.__dshAnnotate.quiet(false)');
-            await webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.clearHighlight && window.__dshAnnotate.clearHighlight()');
+            try { await withTimeout(webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.quiet && window.__dshAnnotate.quiet(false)'), 2000, 'unquiet'); } catch {}
+            try { await withTimeout(webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.clearHighlight && window.__dshAnnotate.clearHighlight()'), 2000, 'clear'); } catch {}
           }
           const png = image && typeof image.toDataURL === 'function' ? image.toDataURL() : '';
           const base64 = typeof png === 'string' && png.indexOf(',') >= 0 ? png.slice(png.indexOf(',') + 1) : '';
@@ -223,17 +293,23 @@ ${script}
           diag(`shot ${annotation.id}: ${base64.length} b64`);
         } catch (error) {
           diag(`shot ${annotation.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+          try { await webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.notify && window.__dshAnnotate.notify("截图超时，已跳过，可以继续操作")', true); } catch {}
         }
       };
 
+      const captureShot = (webview, annotation) => serializeCapture(() => runCaptureShot(webview, annotation));
+
       const drain = async () => {
+        if (draining) return;
+        draining = true;
+        try {
         const pendingShots = [];
         for (const webview of browserWebviews()) {
           try {
-            const events = await webview.executeJavaScript(
+            const events = await withTimeout(webview.executeJavaScript(
               'window.__dshAnnotate && window.__dshAnnotate.drain ? window.__dshAnnotate.drain() : []',
               true,
-            );
+            ), 3000, 'drain');
             if (Array.isArray(events)) {
               for (const event of events) {
                 if (event && typeof event === 'object' && typeof event.type === 'string') {
@@ -245,7 +321,12 @@ ${script}
           } catch {}
         }
         await flush();
-        for (const [webview, annotation] of pendingShots) await captureShot(webview, annotation);
+        for (const [webview, annotation] of pendingShots) {
+          await captureShot(webview, annotation);
+        }
+        } finally {
+          draining = false;
+        }
       };
 
       const refreshOrigin = async () => {
@@ -271,7 +352,7 @@ ${script}
         }
         for (const webview of browserWebviews()) {
           try {
-            const version = await webview.executeJavaScript('window.__dshAnnotate ? window.__dshAnnotate.version : 0', true);
+            const version = await withTimeout(webview.executeJavaScript('window.__dshAnnotate ? window.__dshAnnotate.version : 0', true), 3000, 'version');
             if (version !== OVERLAY_VERSION) inject(webview, 'health');
           } catch {}
         }
@@ -283,17 +364,39 @@ ${script}
       observer.observe(document.documentElement, { childList: true, subtree: true });
       const interval = window.setInterval(scan, 2000);
       const healthTimer = window.setInterval(health, 3000);
+      /** Clear the live list when the task finishes; keep task.notes for manual after shots. */
+      let clearingTask = false;
+      const autoClear = async () => {
+        if (clearingTask) return;
+        let snapshot = null;
+        try { snapshot = await fetchJson('/state'); } catch {}
+        if (!snapshot || !snapshot.task || snapshot.task.done !== true) return;
+        clearingTask = true;
+        try {
+          await fetchJson('/task-clear', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+          const views = browserWebviews();
+          if (views.length === 0) pendingClear = true;
+          for (const webview of views) {
+            try { await webview.executeJavaScript('window.__dshAnnotate && window.__dshAnnotate.reset && window.__dshAnnotate.reset()', true); } catch {}
+          }
+        } finally {
+          clearingTask = false;
+        }
+      };
+
       const drainTimer = window.setInterval(drain, 200);
+      const clearTimer = window.setInterval(autoClear, 1000);
       const originTimer = window.setInterval(refreshOrigin, 10000);
       watcherInject = inject;
-      console.info('[web-annotate] watching for DSH Browser webviews (v16)');
-      diag('watcher v16 started');
+      console.info('[web-annotate] watching for DSH Browser webviews (v39)');
+      diag('watcher v39 started');
       return () => {
         if (watcherInject === inject) watcherInject = null;
         observer.disconnect();
         window.clearInterval(interval);
         window.clearInterval(healthTimer);
         window.clearInterval(drainTimer);
+        window.clearInterval(clearTimer);
         window.clearInterval(originTimer);
         if (timer) window.clearTimeout(timer);
       };
@@ -361,6 +464,8 @@ ${script}
       return { start, end, block: lines.slice(start, end).join('\n') };
     }
 
+    let quoteInsertGuard = '';
+
     function AttachmentDock(props) {
       const sessionId = props.sessionId;
       const [state, setState] = React.useState(null);
@@ -411,20 +516,21 @@ ${script}
             const next = [...lines.slice(0, found.start), ...lines.slice(found.end)].join('\n').replace(/\n{3,}/g, '\n\n').trim();
             try { inputActions.setDraft(next); } catch {}
           }
+          quoteInsertGuard = '';
           quoteRef.current = '';
           return;
         }
-        if (found !== null && found.block === block) return;
-        if (quoteRef.current === block) return;
+        // One quote block only: never append a second one.
+        if (found !== null) {
+          quoteRef.current = block;
+          return;
+        }
+        const guardKey = `${sessionId}|${block}`;
+        if (quoteInsertGuard === guardKey) return;
+        quoteInsertGuard = guardKey;
         try {
-          if (found !== null) {
-            const lines = current.split('\n');
-            const next = [...lines.slice(0, found.start), ...block.split('\n'), ...lines.slice(found.end)].join('\n');
-            inputActions.setDraft(next);
-          } else {
-            const text = current.trim();
-            inputActions.setDraft(text === '' ? `${block}\n` : `${block}\n\n${text}`);
-          }
+          const text = current.trim();
+          inputActions.setDraft(text === '' ? `${block}\n` : `${block}\n\n${text}`);
           quoteRef.current = block;
           diag(`quote file block: ${block.split('\n')[1] || ''}`);
         } catch {}
@@ -632,92 +738,6 @@ ${script}
       }, [inputActions]);
 
       return null;
-    }
-
-    /** Frame-wide button pinned over the Browser toolbar (never over the page). */
-    function ToolbarLauncher() {
-      const [box, setBox] = React.useState(null);
-      const [count, setCount] = React.useState(0);
-      React.useEffect(() => {
-        let alive = true;
-        const update = () => {
-          if (!alive) return;
-          let target = null;
-          for (const webview of browserWebviews()) {
-            const rect = safeCall(() => webview.getBoundingClientRect(), null);
-            if (rect && rect.width > 120 && rect.height > 120) {
-              target = rect;
-              break;
-            }
-          }
-          if (target === null || target.top < 36) {
-            setBox(null);
-          } else {
-            setBox({
-              left: Math.max(0, Math.round(target.right - 122)),
-              top: Math.max(0, Math.round(target.top - 33)),
-            });
-          }
-          fetchJson('/state').then((next) => {
-            if (alive && next && Array.isArray(next.annotations)) {
-              setCount(next.annotations.filter((item) => typeof item.comment === 'string' && item.comment.trim() !== '').length);
-            }
-          }).catch(() => {});
-        };
-        update();
-        const timer = setInterval(update, 600);
-        window.addEventListener('resize', update);
-        return () => {
-          alive = false;
-          clearInterval(timer);
-          window.removeEventListener('resize', update);
-        };
-      }, []);
-      if (box === null) return null;
-      const start = () => {
-        for (const webview of browserWebviews()) {
-          try {
-            webview.executeJavaScript(
-              'window.__dshAnnotate && window.__dshAnnotate.enter ? window.__dshAnnotate.enter() : false',
-              true,
-            );
-          } catch {}
-        }
-        diag('toolbar launcher: enter');
-      };
-      return h('div', {
-        style: {
-          position: 'fixed',
-          left: `${box.left}px`,
-          top: `${box.top}px`,
-          zIndex: 2147483000,
-          pointerEvents: 'auto',
-        },
-      }, h('button', {
-        type: 'button',
-        title: '在右侧浏览器页面进入批注模式',
-        onClick: start,
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '6px',
-          height: '26px',
-          padding: '0 10px',
-          border: '0',
-          borderRadius: '6px',
-          background: '#3b82f6',
-          color: '#fff',
-          fontFamily: 'inherit',
-          fontSize: '12px',
-          fontWeight: '600',
-          cursor: 'pointer',
-          boxShadow: '0 2px 8px rgba(37,99,235,.35)',
-        },
-      }, [
-        h('span', { key: 'i', style: { fontSize: '13px', lineHeight: '1' } }, '✎'),
-        h('span', { key: 't' }, '批注'),
-        count > 0 ? h('span', { key: 'n', style: { opacity: 0.85 } }, String(count)) : null,
-      ]));
     }
 
     return {

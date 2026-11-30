@@ -18,7 +18,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -33,11 +33,10 @@ const SYNC_PATH = `${API}/sync`;
 const ATTACH_PATH = `${API}/attach`;
 const DETACH_PATH = `${API}/detach`;
 const COMMENT_PATH = `${API}/comment`;
-const DIAG_PATH = `${API}/diag`;
 const OPEN_PATH = `${API}/open-folder`;
 const SHOT_PATH = `${API}/shot`;
 const EXPORT_DIR = process.env.DSH_ANNOTATE_EXPORT_DIR
-  || join(process.env.DSH_HOME || process.env.DSH_PROFILE_DIR || tmpdir(), 'web-annotate', 'export');
+  || join(process.env.DSH_HOME || process.env.DSH_PROFILE_DIR || tmpdir(), 'work', '工具开发', '网页批注');
 const APPLY_PATH = `${API}/apply`;
 const CLAIM_PATH = `${API}/claim`;
 const ACK_PATH = `${API}/ack`;
@@ -166,11 +165,23 @@ function buildDigest(annotations) {
     lines.push('');
     lines.push(`【页面 ${pageIndex + 1}】${url}${title}`);
     items.forEach((item, index) => {
-      const identity = [item.tag, item.idAttr ? `#${item.idAttr}` : '', ...(item.classes ?? []).slice(0, 3).map((c) => `.${c}`)].join('');
+      const isShape = item.kind === 'rect' || item.kind === 'arrow';
+      const identity = isShape
+        ? (item.kind === 'rect' ? '框选区域' : '箭头')
+        : [item.tag, item.idAttr ? `#${item.idAttr}` : '', ...(item.classes ?? []).slice(0, 3).map((c) => `.${c}`)].join('');
       const text = item.text ? `  文本「${item.text}」` : '';
       lines.push('');
       lines.push(`${index + 1}. ${identity}${text}`);
-      lines.push(`   选择器：${item.selector}`);
+      if (isShape) {
+        if (item.kind === 'rect' && item.rect) {
+          lines.push(`   位置：框选区域 ${Math.round(item.rect.w)}×${Math.round(item.rect.h)}，左上角 (${Math.round(item.rect.x)}, ${Math.round(item.rect.y)})，见截图中红色框`);
+        } else if (item.kind === 'arrow' && item.arrow) {
+          lines.push(`   位置：箭头 (${Math.round(item.arrow.x1)}, ${Math.round(item.arrow.y1)}) → (${Math.round(item.arrow.x2)}, ${Math.round(item.arrow.y2)})，见截图中红色箭头`);
+        }
+        if (item.selector) lines.push(`   指向元素：${item.selector}`);
+      } else {
+        lines.push(`   选择器：${item.selector}`);
+      }
       lines.push(`   批注：${item.comment.trim()}`);
     });
   });
@@ -201,11 +212,30 @@ class AnnotateStore {
     // A stable token keeps already-injected pages working across Host restarts.
     this.token = persisted.token || randomBytes(16).toString('hex');
     this.annotations = persisted.annotations;
+    this.pendingShots = new Map();
+    this.pendingAfterShots = new Map();
+    // Reconcile screenshots that were written before their annotation reached the store.
+    for (const item of this.annotations) {
+      if (typeof item.shot === 'string' && item.shot !== '') continue;
+      if (typeof item.id !== 'string' || item.id === '') continue;
+      const candidate = `shots/${item.id}.png`;
+      try {
+        if (existsSync(join(SHOTS_DIR, `${item.id}.png`))) item.shot = candidate;
+      } catch {}
+    }
+    for (const item of this.annotations) {
+      if (typeof item.afterShot === 'string' && item.afterShot !== '') continue;
+      if (typeof item.id !== 'string' || item.id === '') continue;
+      try {
+        if (existsSync(join(SHOTS_DIR, `${item.id}-after.png`))) item.afterShot = `shots/${item.id}-after.png`;
+      } catch {}
+    }
     this.pending = undefined;
     this.persistTimer = undefined;
     this.diag = [];
     this.attached = new Map();
     this.lastExport = '';
+    this.task = { notes: [], report: '', done: false };
     this.persist();
   }
 
@@ -218,7 +248,12 @@ class AnnotateStore {
       return false;
     }
     let exported = '';
-    try { exported = this.autoExport(); } catch (error) { this.log('attach export FAILED', error instanceof Error ? error.message : String(error)); }
+    // A new task starts with before-only evidence; the after shots arrive once the turn is done.
+    for (const item of this.annotations) {
+      if (item && typeof item === 'object' && 'afterShot' in item) delete item.afterShot;
+    }
+    this.task = { notes: this.annotations.slice(), report: '', done: false };
+    try { exported = this.autoExport(true, this.task.notes); } catch (error) { this.log('attach export FAILED', error instanceof Error ? error.message : String(error)); }
     this.attached.set(sessionId, { text: buildAttachText(notes, exported), count: notes.length, used: false, sawUser: false, hidden: false, at: Date.now() });
     this.log('attach', `${sessionId} (${notes.length})`);
     return true;
@@ -278,6 +313,23 @@ class AnnotateStore {
     if (!annotation || typeof annotation.id !== 'string') return;
     if (typeof annotation.comment !== 'string') annotation.comment = '';
     const existing = this.annotations.findIndex((item) => item.id === annotation.id);
+    if (existing >= 0) {
+      const previous = this.annotations[existing];
+      if ((typeof annotation.shot !== 'string' || annotation.shot === '') && typeof previous.shot === 'string' && previous.shot !== '') {
+        annotation.shot = previous.shot;
+      }
+      if ((typeof annotation.afterShot !== 'string' || annotation.afterShot === '') && typeof previous.afterShot === 'string' && previous.afterShot !== '') {
+        annotation.afterShot = previous.afterShot;
+      }
+    }
+    if ((typeof annotation.shot !== 'string' || annotation.shot === '') && this.pendingShots.has(annotation.id)) {
+      annotation.shot = this.pendingShots.get(annotation.id);
+    }
+    if ((typeof annotation.afterShot !== 'string' || annotation.afterShot === '') && this.pendingAfterShots.has(annotation.id)) {
+      annotation.afterShot = this.pendingAfterShots.get(annotation.id);
+    }
+    this.pendingShots.delete(annotation.id);
+    this.pendingAfterShots.delete(annotation.id);
     if (existing >= 0) this.annotations[existing] = annotation;
     else this.annotations.push(annotation);
     this.persist();
@@ -345,40 +397,56 @@ class AnnotateStore {
   }
 
   /** Build the detailed markdown file (shot, position, text, comment) on send. */
-  autoExport() {
-    const notes = textAnnotations(this.annotations);
+  autoExport(newCycle, list) {
+    const notes = textAnnotations(Array.isArray(list) ? list : this.annotations);
     if (notes.length === 0) return '';
-    const now = new Date();
-    const pad = (value) => String(value).padStart(2, '0');
-    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    const file = join(EXPORT_DIR, `网页批注-${stamp}.html`);
-    writeFileSync(file, this.buildHtmlReport(), 'utf8');
+    if (newCycle === true || this.task.report === '' || typeof this.task.report !== 'string') {
+      const now = new Date();
+      const pad = (value) => String(value).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      this.task.report = join(EXPORT_DIR, `网页批注-${stamp}.html`);
+    }
+    const file = this.task.report;
+    mkdirSync(EXPORT_DIR, { recursive: true });
+    writeFileSync(file, this.buildHtmlReport(Array.isArray(list) ? list : this.annotations), 'utf8');
     this.lastExport = file;
     this.log('auto-export', file);
     return file;
   }
 
   /** Self-contained HTML report: text + full-page screenshots in one file. */
-  buildHtmlReport() {
+  buildHtmlReport(list) {
     const escape = (value) => String(value == null ? '' : value)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    const notes = textAnnotations(this.annotations);
+    const notes = textAnnotations(Array.isArray(list) ? list : this.annotations);
     const items = notes.map((item, index) => {
-      const label = [item.tag || '', item.idAttr ? `#${item.idAttr}` : '',
-        Array.isArray(item.classes) && item.classes.length > 0 ? `.${item.classes[0]}` : ''].join('');
-      let image = '<div class="noimg">（截图未生成）</div>';
-      if (item.shot) {
+      const isShape = item.kind === 'rect' || item.kind === 'arrow';
+      const label = isShape
+        ? (item.kind === 'rect' ? '框选区域' : '箭头')
+        : [item.tag || '', item.idAttr ? `#${item.idAttr}` : '',
+          Array.isArray(item.classes) && item.classes.length > 0 ? `.${item.classes[0]}` : ''].join('');
+      const readShot = (relative, alt) => {
+        if (typeof relative !== 'string' || relative === '') return '<div class="noimg">（截图未生成）</div>';
         try {
-          const base64 = readFileSync(join(storeDir, item.shot)).toString('base64');
-          image = `<img src="data:image/png;base64,${base64}" alt="批注 ${index + 1}">`;
+          const base64 = readFileSync(join(storeDir, relative)).toString('base64');
+          return `<img src="data:image/png;base64,${base64}" alt="${escape(alt)}">`;
         } catch {
-          image = '<div class="noimg">（截图文件缺失）</div>';
+          return '<div class="noimg">（截图文件缺失）</div>';
         }
+      };
+      let image = readShot(item.shot, `批注 ${index + 1}`);
+      if (typeof item.afterShot === 'string' && item.afterShot !== '') {
+        image = `<div class="compare"><figure><figcaption>修改前</figcaption>${readShot(item.shot, `批注 ${index + 1} 修改前`)}</figure><figure><figcaption>修改后</figcaption>${readShot(item.afterShot, `批注 ${index + 1} 修改后`)}</figure></div>`;
       }
       const rows = [];
       if (item.url) rows.push(`<tr><td class="k">页面</td><td><code>${escape(item.url)}</code></td></tr>`);
+      if (isShape && item.kind === 'rect' && item.rect) {
+        rows.push(`<tr><td class="k">区域</td><td>${Math.round(item.rect.x)}, ${Math.round(item.rect.y)} · ${Math.round(item.rect.w)}×${Math.round(item.rect.h)}</td></tr>`);
+      } else if (isShape && item.arrow) {
+        rows.push(`<tr><td class="k">箭头</td><td>(${Math.round(item.arrow.x1)}, ${Math.round(item.arrow.y1)}) → (${Math.round(item.arrow.x2)}, ${Math.round(item.arrow.y2)})</td></tr>`);
+      }
       if (item.selector) rows.push(`<tr><td class="k">位置</td><td><code>${escape(item.selector)}</code></td></tr>`);
-      if (item.rect) rows.push(`<tr><td class="k">坐标</td><td>${Math.round(item.rect.x)}, ${Math.round(item.rect.y)} · ${Math.round(item.rect.w)}×${Math.round(item.rect.h)}</td></tr>`);
+      if (item.rect && !isShape) rows.push(`<tr><td class="k">坐标</td><td>${Math.round(item.rect.x)}, ${Math.round(item.rect.y)} · ${Math.round(item.rect.w)}×${Math.round(item.rect.h)}</td></tr>`);
       if (item.text) rows.push(`<tr><td class="k">文本</td><td>${escape(item.text)}</td></tr>`);
       return [
         '<section class="item">',
@@ -409,6 +477,10 @@ td.k{width:64px;color:#86909c;white-space:nowrap}
 code{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#4e5969;word-break:break-all}
 .comment{background:#eef4ff;border-left:3px solid #3b82f6;border-radius:6px;padding:8px 10px;white-space:pre-wrap;font-size:14px;margin-bottom:10px}
 img{display:block;max-width:100%;border:1px solid rgba(0,0,0,.10);border-radius:8px;margin-top:4px}
+.compare{display:flex;flex-direction:column;gap:14px;margin-top:6px}
+.compare figure{margin:0;min-width:0}
+.compare figcaption{color:#86909c;font-size:12px;margin:0 0 4px}
+.compare img{margin-top:0;width:100%}
 .noimg{color:#c9cdd4;font-size:12px;padding:10px;background:#f7f8fa;border-radius:8px}
 footer{color:#a9aeb8;font-size:12px;text-align:center;margin-top:24px}
 </style></head><body><div class="wrap">
@@ -430,6 +502,11 @@ ${items}
       }),
       digest: notes.length > 0 ? buildDigest(notes) : '',
       lastExport: this.lastExport,
+      task: {
+        notes: this.task.notes,
+        report: this.task.report,
+        done: this.task.done,
+      },
       pending: this.pending ? { ...this.pending } : null,
       debug: this.diag.slice(-30),
     };
@@ -512,18 +589,64 @@ export function apply(ctx) {
               writeJson(res, 400, { error: 'id and data are required' });
               return;
             }
-            const name = `${id.replace(/[^\w-]/g, '')}.png`;
+            const after = body.after === true;
+            const name = after ? `${id.replace(/[^\w-]/g, '')}-after.png` : `${id.replace(/[^\w-]/g, '')}.png`;
             mkdirSync(SHOTS_DIR, { recursive: true });
             writeFileSync(join(SHOTS_DIR, name), Buffer.from(data, 'base64'));
-            const item = store.annotations.find((entry) => entry.id === id);
+            const item = store.annotations.find((entry) => entry.id === id)
+              || store.task.notes.find((entry) => entry.id === id);
             if (item !== undefined) {
-              item.shot = `shots/${name}`;
+              if (after) item.afterShot = `shots/${name}`;
+              else item.shot = `shots/${name}`;
               store.persist();
+            } else if (after) {
+              store.pendingAfterShots.set(id, `shots/${name}`);
+            } else {
+              store.pendingShots.set(id, `shots/${name}`);
             }
-            store.log('shot', `${id} (${data.length} b64)`);
-            writeJson(res, 200, { ok: true, shot: `shots/${name}` });
+            store.log(after ? 'after-shot' : 'shot', `${id} (${data.length} b64)`);
+            writeJson(res, 200, { ok: true, shot: `shots/${name}`, after });
           })
           .catch(() => writeJson(res, 400, { error: 'bad request' }));
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API}/task-clear`,
+      handler: (req, res) => {
+        if (!isLoopbackRequest(req)) {
+          writeJson(res, 403, { error: 'forbidden: loopback-only' });
+          return;
+        }
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { error: `method not allowed: ${req.method}` });
+          return;
+        }
+        // Keep task.notes as the archive for manual "after" shots; clear only the live list.
+        store.annotations = [];
+        store.task.done = false;
+        store.persist();
+        writeJson(res, 200, store.state());
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API}/export-report`,
+      handler: (req, res) => {
+        if (!isLoopbackRequest(req)) {
+          writeJson(res, 403, { error: 'forbidden: loopback-only' });
+          return;
+        }
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { error: `method not allowed: ${req.method}` });
+          return;
+        }
+        try {
+          const list = store.task.notes.length > 0 ? store.task.notes : store.annotations;
+          writeJson(res, 200, { file: store.autoExport(false, list) });
+        } catch (error) {
+          writeJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+        }
       },
     },
     {
@@ -715,26 +838,6 @@ export function apply(ctx) {
     },
     {
       kind: 'exact',
-      path: DIAG_PATH,
-      handler: (req, res) => {
-        if (!isLoopbackRequest(req)) {
-          writeJson(res, 403, { error: 'forbidden: loopback-only' });
-          return;
-        }
-        if (req.method !== 'POST') {
-          writeJson(res, 405, { error: `method not allowed: ${req.method}` });
-          return;
-        }
-        readJsonBody(req)
-          .then((body) => {
-            store.log(typeof body.source === 'string' ? body.source : 'client', typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail ?? ''));
-            writeJson(res, 200, { ok: true });
-          })
-          .catch(() => writeJson(res, 400, { error: 'bad request' }));
-      },
-    },
-    {
-      kind: 'exact',
       path: CLAIM_PATH,
       handler: (req, res) => {
         if (!isLoopbackRequest(req)) {
@@ -810,7 +913,7 @@ export function apply(ctx) {
     const entry = store.attached.get(session.id);
     if (entry === undefined) return;
     if (event.type === 'user/message') {
-      try { store.autoExport(); } catch (error) { store.log('auto-export FAILED', error instanceof Error ? error.message : String(error)); }
+      store.persist();
       // The user message after attach is the carrier; a tool-result continuation
       // of the previous turn must not consume the attachment. Hide the bar at
       // once, but keep the prompt text until this turn's assembly has used it.
@@ -820,6 +923,7 @@ export function apply(ctx) {
       return;
     }
     if (event.type === 'turn/end' && entry.used === true && entry.sawUser === true) {
+      store.task.done = true;
       store.detach(session.id);
     }
   }), 'web-annotate: attached lifecycle');

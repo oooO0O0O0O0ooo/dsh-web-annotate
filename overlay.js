@@ -14,7 +14,7 @@
   'use strict';
 
   var CONFIG = window.__dshAnnotateConfig || {};
-  var OVERLAY_VERSION = 16;
+  var OVERLAY_VERSION = 39;
 
   if (window.__dshAnnotate && typeof window.__dshAnnotate.ingest === 'function') {
     if (typeof window.__dshAnnotate.configure === 'function') {
@@ -67,6 +67,14 @@
     toastTimer: 0,
     edit: null,
     editingId: null,
+    privacy: (function () {
+      try { return window.localStorage.getItem('dsh-annotate-privacy') === '1'; } catch (error) { return false; }
+    })(),
+    tool: 'element',
+    drag: null,
+    arrowStart: null,
+    arrowStartAt: 0,
+    pendingShape: null,
   };
 
   var ui = {};
@@ -334,7 +342,25 @@
     ui.bar.hidden = true;
     ui.bar.appendChild(el('span', 'dot'));
     ui.bar.appendChild(el('span', 'title', '批注模式'));
-    ui.bar.appendChild(el('span', 'hint', '点击页面元素，Esc 退出'));
+    ui.hint = el('span', 'hint', '点击页面元素，Esc 退出');
+    ui.bar.appendChild(ui.hint);
+    ui.tools = el('span', 'tools');
+    ui.tools.style.cssText = 'display:inline-flex;gap:2px;padding:2px;border-radius:7px;background:#f2f3f5';
+    [['element', '元素'], ['rect', '框选'], ['arrow', '箭头']].forEach(function (entry) {
+      var button = el('button', 'mini tool', entry[1]);
+      button.type = 'button';
+      button.setAttribute('data-tool', entry[0]);
+      button.addEventListener('click', function () { setTool(entry[0]); });
+      ui.tools.appendChild(button);
+    });
+    ui.bar.appendChild(ui.tools);
+    syncTools();
+    ui.privacyBtn = el('button', 'mini', state.privacy ? '遮罩：开' : '遮罩：关');
+    ui.privacyBtn.type = 'button';
+    ui.privacyBtn.title = '截图时遮住表单、可编辑和私有区域（可选）';
+    ui.privacyBtn.addEventListener('click', function () { togglePrivacy(); });
+    syncPrivacyButton();
+    ui.bar.appendChild(ui.privacyBtn);
     ui.exit = el('button', 'btn', '退出批注模式');
     ui.exit.type = 'button';
     ui.bar.appendChild(ui.exit);
@@ -348,14 +374,40 @@
     ui.hoverLabel.hidden = true;
     layer.appendChild(ui.hoverLabel);
 
+    var svgNs = 'http://www.w3.org/2000/svg';
+    ui.dragSvg = document.createElementNS(svgNs, 'svg');
+    ui.dragSvg.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none;display:none;overflow:visible;z-index:6';
+    ui.dragRect = document.createElementNS(svgNs, 'rect');
+    ui.dragRect.setAttribute('fill', 'rgba(245,63,63,.12)');
+    ui.dragRect.setAttribute('stroke', '#f53f3f');
+    ui.dragRect.setAttribute('stroke-width', '2');
+    ui.dragRect.setAttribute('rx', '3');
+    ui.dragLine = document.createElementNS(svgNs, 'line');
+    ui.dragLine.setAttribute('stroke', '#f53f3f');
+    ui.dragLine.setAttribute('stroke-width', '3');
+    ui.dragLine.setAttribute('stroke-linecap', 'round');
+    ui.dragHead = document.createElementNS(svgNs, 'polygon');
+    ui.dragHead.setAttribute('fill', '#f53f3f');
+    ui.dragSvg.appendChild(ui.dragRect);
+    ui.dragSvg.appendChild(ui.dragLine);
+    ui.dragSvg.appendChild(ui.dragHead);
+    layer.appendChild(ui.dragSvg);
+
+    ui.shapes = el('div', 'shapes');
+    ui.shapes.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:3';
+    layer.appendChild(ui.shapes);
+
     ui.card = el('div', 'card');
     ui.card.hidden = true;
-    var head = el('div', 'card-head');
+    var cardHead = el('div', 'card-head');
+    ui.cardNum = el('span', 'card-num', '');
+    ui.cardNum.style.cssText = 'flex:0 0 auto;width:22px;height:22px;border-radius:50%;background:#3b82f6;color:#fff;font:600 12px/22px -apple-system,sans-serif;text-align:center';
+    cardHead.appendChild(ui.cardNum);
     ui.cardTag = el('span', 'card-tag');
     ui.cardSel = el('span', 'card-sel');
-    head.appendChild(ui.cardTag);
-    head.appendChild(ui.cardSel);
-    ui.card.appendChild(head);
+    cardHead.appendChild(ui.cardTag);
+    cardHead.appendChild(ui.cardSel);
+    ui.card.appendChild(cardHead);
 
     ui.styles = el('div', 'styles');
     ui.swatches = {};
@@ -427,7 +479,23 @@
     ui.styles.appendChild(weightRow);
     ui.card.appendChild(ui.styles);
 
-    ui.card.appendChild(el('div', 'style-note', '修改会实时应用到页面，保存后写进批注'));
+    ui.styleNote = el('div', 'style-note', '修改会实时应用到页面，保存后写进批注');
+    ui.card.appendChild(ui.styleNote);
+
+    ui.shapeNote = el('div', 'style-note', '区域批注：截图会画出红色框/箭头，在下面写要求');
+    ui.shapeNote.hidden = true;
+    ui.card.appendChild(ui.shapeNote);
+
+    ui.privacy = el('label', 'privacy');
+    ui.privacy.style.cssText = 'display:flex;align-items:center;gap:6px;margin:2px 14px 8px;font-size:12px;color:#4e5969;cursor:pointer;user-select:none';
+    ui.privacyInput = document.createElement('input');
+    ui.privacyInput.type = 'checkbox';
+    ui.privacyInput.checked = state.privacy;
+    ui.privacyInput.style.cssText = 'margin:0;accent-color:#3b82f6';
+    ui.privacyInput.addEventListener('change', function () { togglePrivacy(ui.privacyInput.checked); });
+    ui.privacy.appendChild(ui.privacyInput);
+    ui.privacy.appendChild(document.createTextNode('截图时遮住表单/可编辑区域（可选）'));
+    ui.card.appendChild(ui.privacy);
 
     ui.input = el('textarea');
     ui.input.placeholder = '描述问题或期望的修改；只改样式也可以直接保存';
@@ -497,13 +565,33 @@
     state.toastTimer = setTimeout(function () { ui.toast.hidden = true; }, ms || 2400);
   }
 
+  function syncPrivacyButton() {
+    if (!ui.privacyBtn) return;
+    ui.privacyBtn.textContent = state.privacy ? '遮罩：开' : '遮罩：关';
+    ui.privacyBtn.style.background = state.privacy ? '#e8f3ff' : '';
+    ui.privacyBtn.style.color = state.privacy ? '#2f74e0' : '';
+    ui.privacyBtn.style.borderColor = state.privacy ? '#bedaff' : '';
+  }
+
+  function togglePrivacy(on) {
+    state.privacy = on === undefined ? !state.privacy : !!on;
+    try { window.localStorage.setItem('dsh-annotate-privacy', state.privacy ? '1' : '0'); } catch (error) {}
+    if (ui.privacyInput) ui.privacyInput.checked = state.privacy;
+    syncPrivacyButton();
+    toast(state.privacy ? '已开启：截图会遮住表单/可编辑区域' : '已关闭：截图显示原始内容');
+  }
+
   function setMode(on) {
     state.mode = !!on;
     ui.bar.hidden = !state.mode;
     ui.handle.hidden = state.mode;
     if (!state.mode) {
+      cancelDrag();
+      state.arrowStart = null;
       cancelCard();
       hideHighlight();
+    } else {
+      syncTools();
     }
     try {
       document.documentElement.style.cursor = state.mode ? 'crosshair' : '';
@@ -546,6 +634,214 @@
     ui.inputs.fontWeight.value = weightKnown ? String(initial.fontWeight) : '400';
   }
 
+  function syncTools() {
+    if (!ui.tools) return;
+    var buttons = ui.tools.querySelectorAll('[data-tool]');
+    for (var index = 0; index < buttons.length; index++) {
+      var on = buttons[index].getAttribute('data-tool') === state.tool;
+      buttons[index].style.background = on ? '#fff' : 'transparent';
+      buttons[index].style.color = on ? '#1d2129' : '#86909c';
+      buttons[index].style.boxShadow = on ? '0 1px 3px rgba(0,0,0,.12)' : 'none';
+    }
+    if (ui.hint) {
+      ui.hint.textContent = state.tool === 'rect' ? '拖拽框选区域，Esc 退出'
+        : state.tool === 'arrow' ? '从起点拖到终点，Esc 退出'
+        : '点击页面元素，Esc 退出';
+    }
+  }
+
+  function setTool(tool) {
+    state.tool = tool === 'rect' || tool === 'arrow' ? tool : 'element';
+    state.arrowStart = null;
+    cancelDrag();
+    syncTools();
+  }
+
+  function cancelDrag() {
+    state.drag = null;
+    if (ui.dragSvg) ui.dragSvg.style.display = 'none';
+  }
+
+  function drawDragPreview() {
+    var drag = state.drag;
+    if (!drag || !ui.dragSvg) return;
+    ui.dragSvg.style.display = 'block';
+    if (drag.tool === 'rect') {
+      var x = Math.min(drag.x1, drag.x2);
+      var y = Math.min(drag.y1, drag.y2);
+      var w = Math.abs(drag.x2 - drag.x1);
+      var h = Math.abs(drag.y2 - drag.y1);
+      ui.dragRect.setAttribute('x', String(x));
+      ui.dragRect.setAttribute('y', String(y));
+      ui.dragRect.setAttribute('width', String(w));
+      ui.dragRect.setAttribute('height', String(h));
+      ui.dragRect.style.display = '';
+      ui.dragLine.style.display = 'none';
+      ui.dragHead.style.display = 'none';
+      return;
+    }
+    ui.dragRect.style.display = 'none';
+    ui.dragLine.style.display = '';
+    ui.dragHead.style.display = '';
+    ui.dragLine.setAttribute('x1', String(drag.x1));
+    ui.dragLine.setAttribute('y1', String(drag.y1));
+    ui.dragLine.setAttribute('x2', String(drag.x2));
+    ui.dragLine.setAttribute('y2', String(drag.y2));
+    var angle = Math.atan2(drag.y2 - drag.y1, drag.x2 - drag.x1);
+    var size = 11;
+    var left = drag.x2 - size * Math.cos(angle - Math.PI / 6);
+    var leftY = drag.y2 - size * Math.sin(angle - Math.PI / 6);
+    var right = drag.x2 - size * Math.cos(angle + Math.PI / 6);
+    var rightY = drag.y2 - size * Math.sin(angle + Math.PI / 6);
+    ui.dragHead.setAttribute('points', drag.x2 + ',' + drag.y2 + ' ' + left + ',' + leftY + ' ' + right + ',' + rightY);
+  }
+
+  function finishShape(drag) {
+    if (!drag) return;
+    var w = Math.abs(drag.x2 - drag.x1);
+    var h = Math.abs(drag.y2 - drag.y1);
+    if (drag.tool === 'rect' && (w < 8 || h < 8)) {
+      toast('拖出一个更大的区域');
+      return;
+    }
+    var distance = Math.sqrt(Math.pow(drag.x2 - drag.x1, 2) + Math.pow(drag.y2 - drag.y1, 2));
+    if (drag.tool === 'arrow' && distance < 12) {
+      state.arrowStart = { x: drag.x2, y: drag.y2 };
+      state.arrowStartAt = Date.now();
+      toast('再点一下箭头终点');
+      return;
+    }
+    var scroll = { x: window.scrollX, y: window.scrollY };
+    var endElement = null;
+    if (drag.tool === 'arrow') {
+      var target = document.elementFromPoint(drag.x2, drag.y2);
+      if (target && !isOurNode(target) && target !== document.documentElement && target !== document.body) endElement = target;
+    }
+    openShapeCard({
+      kind: drag.tool,
+      rect: { x: Math.min(drag.x1, drag.x2) + scroll.x, y: Math.min(drag.y1, drag.y2) + scroll.y, w: w, h: h },
+      arrow: {
+        x1: drag.x1 + scroll.x,
+        y1: drag.y1 + scroll.y,
+        x2: drag.x2 + scroll.x,
+        y2: drag.y2 + scroll.y,
+      },
+      scroll: scroll,
+    }, endElement);
+  }
+
+  function openShapeCard(shape, endElement, existing) {
+    state.selected = existing ? Object.assign({}, existing) : {
+      id: newId(),
+      kind: shape.kind,
+      tag: endElement ? endElement.tagName.toLowerCase() : (shape.kind === 'rect' ? '区域' : '箭头'),
+      idAttr: endElement ? (endElement.id || '') : '',
+      classes: endElement ? Array.prototype.slice.call(endElement.classList || []).slice(0, 6) : [],
+      text: endElement ? textOf(endElement) : '',
+      selector: endElement ? selectorFor(endElement) : '',
+      rect: shape.kind === 'rect'
+        ? { x: Math.round(shape.rect.x - shape.scroll.x), y: Math.round(shape.rect.y - shape.scroll.y), w: Math.round(shape.rect.w), h: Math.round(shape.rect.h) }
+        : (endElement ? (function () {
+          var rect = endElement.getBoundingClientRect();
+          return { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) };
+        })() : { x: 0, y: 0, w: 0, h: 0 }),
+      arrow: shape.kind === 'arrow'
+        ? { x1: Math.round(shape.arrow.x1 - shape.scroll.x), y1: Math.round(shape.arrow.y1 - shape.scroll.y),
+          x2: Math.round(shape.arrow.x2 - shape.scroll.x), y2: Math.round(shape.arrow.y2 - shape.scroll.y) }
+        : undefined,
+      scroll: { x: shape.scroll.x, y: shape.scroll.y },
+      viewport: { w: Math.round(window.innerWidth), h: Math.round(window.innerHeight) },
+      styleSummary: '',
+      comment: '',
+      styleEdits: {},
+      url: canonicalUrl(pageUrl()),
+      title: document.title,
+      createdAt: Date.now(),
+    };
+    state.selectedElement = endElement || null;
+    state.editingId = existing && typeof existing.id === 'string' ? existing.id : null;
+    state.edit = null;
+    if (ui.styles) ui.styles.hidden = true;
+    if (ui.styleNote) ui.styleNote.hidden = true;
+    if (ui.shapeNote) ui.shapeNote.hidden = false;
+    ui.cardTag.textContent = state.selected.kind === 'rect' ? '框选区域' : '箭头批注';
+    ui.cardSel.textContent = state.selected.kind === 'rect'
+      ? (state.selected.rect.w + '×' + state.selected.rect.h)
+      : (state.selected.arrow
+        ? ('(' + state.selected.arrow.x1 + ',' + state.selected.arrow.y1 + ') → (' + state.selected.arrow.x2 + ',' + state.selected.arrow.y2 + ')')
+        : '箭头');
+    ui.cardSel.title = ui.cardSel.textContent;
+    ui.input.value = state.selected.comment || '';
+    var shapeIndex = state.editingId
+      ? state.annotations.findIndex(function (entry) { return entry.id === state.editingId; }) + 1
+      : state.annotations.length + 1;
+    ui.cardNum.textContent = '#' + (shapeIndex > 0 ? shapeIndex : state.annotations.length + 1);
+    ui.cardNum.hidden = false;
+    ui.save.textContent = state.editingId ? '保存修改' : '保存批注';
+    ui.delete.hidden = !state.editingId;
+    syncControls(readInitialStyle(document.body));
+    ui.card.hidden = false;
+    ui.list.hidden = true;
+    ui.save.disabled = false;
+    renderAll();
+    setTimeout(function () {
+      try { ui.input.focus(); } catch (error) {}
+    }, 30);
+  }
+
+  var shapeEl = null;
+
+  function removeShapeMark() {
+    if (shapeEl && shapeEl.parentNode) {
+      try { shapeEl.parentNode.removeChild(shapeEl); } catch (error) {}
+    }
+    shapeEl = null;
+  }
+
+  function drawShapeMark(item) {
+    removeShapeMark();
+    try { window.scrollTo(item.scroll ? item.scroll.x : 0, item.scroll ? item.scroll.y : 0); } catch (error) {}
+    if (state.privacy) applyPrivacyMask(null);
+    var scrollX = window.scrollX;
+    var scrollY = window.scrollY;
+    var body = document.body || document.documentElement;
+    if (!body) return false;
+    var layer = document.createElement('div');
+    layer.id = '__dsh_annotate_shape__';
+    layer.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none';
+    if (item.kind === 'rect' && item.rect) {
+      var box = document.createElement('div');
+      box.style.cssText = 'position:fixed;border:3px solid #f53f3f;border-radius:5px;background:rgba(245,63,63,.10);box-sizing:border-box;left:' + (item.rect.x - scrollX) + 'px;top:' + (item.rect.y - scrollY) + 'px;width:' + item.rect.w + 'px;height:' + item.rect.h + 'px';
+      layer.appendChild(box);
+    } else if (item.kind === 'arrow' && item.arrow) {
+      var svgNs = 'http://www.w3.org/2000/svg';
+      var svg = document.createElementNS(svgNs, 'svg');
+      svg.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible';
+      var x1 = item.arrow.x1 - scrollX;
+      var y1 = item.arrow.y1 - scrollY;
+      var x2 = item.arrow.x2 - scrollX;
+      var y2 = item.arrow.y2 - scrollY;
+      var line = document.createElementNS(svgNs, 'line');
+      line.setAttribute('x1', x1); line.setAttribute('y1', y1);
+      line.setAttribute('x2', x2); line.setAttribute('y2', y2);
+      line.setAttribute('stroke', '#f53f3f'); line.setAttribute('stroke-width', '3');
+      line.setAttribute('stroke-linecap', 'round');
+      var angle = Math.atan2(y2 - y1, x2 - x1);
+      var size = 11;
+      var head = document.createElementNS(svgNs, 'polygon');
+      head.setAttribute('points', x2 + ',' + y2 + ' ' + (x2 - size * Math.cos(angle - Math.PI / 6)) + ',' + (y2 - size * Math.sin(angle - Math.PI / 6)) + ' ' + (x2 - size * Math.cos(angle + Math.PI / 6)) + ',' + (y2 - size * Math.sin(angle + Math.PI / 6)));
+      head.setAttribute('fill', '#f53f3f');
+      svg.appendChild(line);
+      svg.appendChild(head);
+      layer.appendChild(svg);
+    } else {
+      return false;
+    }
+    body.appendChild(layer);
+    shapeEl = layer;
+    return true;
+  }
+
   function openCard(element, existing) {
     state.selectedElement = element;
     var info = describe(element);
@@ -557,6 +853,9 @@
     }
     state.selected = info;
     state.editingId = existing && typeof existing.id === 'string' ? existing.id : null;
+    if (ui.styles) ui.styles.hidden = false;
+    if (ui.styleNote) ui.styleNote.hidden = false;
+    if (ui.shapeNote) ui.shapeNote.hidden = true;
     var initial = readInitialStyle(element);
     state.edit = {
       element: element,
@@ -569,12 +868,19 @@
     ui.cardSel.textContent = info.selector;
     ui.cardSel.title = info.selector;
     ui.input.value = info.comment || '';
+    var cardIndex = state.editingId
+      ? state.annotations.findIndex(function (entry) { return entry.id === state.editingId; }) + 1
+      : state.annotations.length + 1;
+    ui.cardNum.textContent = '#' + (cardIndex > 0 ? cardIndex : state.annotations.length + 1);
+    ui.cardNum.hidden = false;
     ui.save.textContent = state.editingId ? '保存修改' : '保存批注';
     ui.delete.hidden = !state.editingId;
     syncControls(initial);
     ui.card.hidden = false;
     ui.list.hidden = true;
     ui.save.disabled = false;
+    try { showHighlight(element); } catch (error) {}
+    renderAll();
     setTimeout(function () {
       try { ui.input.focus(); } catch (error) {}
     }, 30);
@@ -599,6 +905,7 @@
   }
 
   function cancelCard() {
+    cancelDrag();
     var edit = state.edit;
     if (edit && edit.element) {
       for (var prop in edit.touched) {
@@ -609,11 +916,40 @@
     state.selected = null;
     state.selectedElement = null;
     state.editingId = null;
+    if (ui.styles) ui.styles.hidden = false;
+    if (ui.styleNote) ui.styleNote.hidden = false;
+    if (ui.shapeNote) ui.shapeNote.hidden = true;
     if (ui.card) ui.card.hidden = true;
-    renderCount();
+    renderAll();
   }
 
   function saveCard() {
+    if (state.selected && (state.selected.kind === 'rect' || state.selected.kind === 'arrow')) {
+      var shapeComment = String(ui.input.value || '').trim();
+      if (shapeComment === '') {
+        toast('写一句批注');
+        try { ui.input.focus(); } catch (error) {}
+        return;
+      }
+      var shapeAnnotation = Object.assign({}, state.selected, {
+        comment: shapeComment,
+        title: document.title,
+        url: canonicalUrl(pageUrl()),
+      });
+      var shapeIndex = state.annotations.findIndex(function (entry) { return entry.id === shapeAnnotation.id; });
+      if (shapeIndex >= 0) state.annotations[shapeIndex] = shapeAnnotation;
+      else state.annotations.push(shapeAnnotation);
+      send({ type: 'save', annotation: shapeAnnotation });
+      state.edit = null;
+      state.selected = null;
+      state.selectedElement = null;
+      state.editingId = null;
+      ui.card.hidden = true;
+      hideHighlight();
+      renderAll();
+      toast(shapeIndex >= 0 ? '已更新批注' : '已保存第 ' + state.annotations.length + ' 条批注');
+      return;
+    }
     var edit = state.edit;
     if (!edit || !state.selected) return;
     var comment = String(ui.input.value || '').trim();
@@ -668,7 +1004,50 @@
     if (ui.list) ui.list.hidden = count === 0 || (ui.card !== undefined && !ui.card.hidden);
   }
 
+  function fingerprintOf(item) {
+    if (!item) return '';
+    var element = resolveElement(item);
+    if (element) {
+      var rect = element.getBoundingClientRect();
+      return ['el', textOf(element).slice(0, 1200), Math.round(rect.left + window.scrollX), Math.round(rect.top + window.scrollY),
+        Math.round(rect.width), Math.round(rect.height), styleSummary(element)].join('|');
+    }
+    if (item.kind === 'rect' || item.kind === 'arrow') {
+      var offsetX = item.scroll ? item.scroll.x : 0;
+      var offsetY = item.scroll ? item.scroll.y : 0;
+      var scrollX = window.scrollX;
+      var scrollY = window.scrollY;
+      var box = null;
+      if (item.kind === 'rect' && item.rect) {
+        box = { left: item.rect.x + offsetX - scrollX, top: item.rect.y + offsetY - scrollY, width: item.rect.w, height: item.rect.h };
+      } else if (item.arrow) {
+        var minX = Math.min(item.arrow.x1, item.arrow.x2) + offsetX - scrollX;
+        var minY = Math.min(item.arrow.y1, item.arrow.y2) + offsetY - scrollY;
+        box = { left: minX, top: minY, width: Math.abs(item.arrow.x2 - item.arrow.x1), height: Math.abs(item.arrow.y2 - item.arrow.y1) };
+      }
+      if (!box) return '';
+      var points = [
+        [box.left + box.width / 2, box.top + box.height / 2],
+        [box.left + 4, box.top + 4],
+        [box.left + box.width - 4, box.top + 4],
+        [box.left + 4, box.top + box.height - 4],
+        [box.left + box.width - 4, box.top + box.height - 4],
+      ];
+      var seen = [];
+      var parts = [];
+      for (var index = 0; index < points.length; index++) {
+        var target = document.elementFromPoint(points[index][0], points[index][1]);
+        if (!target || isOurNode(target) || seen.indexOf(target) >= 0) continue;
+        seen.push(target);
+        parts.push(textOf(target).slice(0, 300));
+      }
+      return ['box', Math.round(box.width), Math.round(box.height), parts.join('~').slice(0, 1200)].join('|');
+    }
+    return '';
+  }
+
   function resolveElement(item) {
+    if (item.kind === 'rect' || item.kind === 'arrow') return null;
     if (item.el && item.el.nodeType === 1 && document.documentElement.contains(item.el)) return item.el;
     if (!item.selector || canonicalUrl(item.url) !== canonicalUrl(pageUrl())) return null;
     try {
@@ -696,6 +1075,9 @@
       body.appendChild(comment);
       var edits = editSummary(item);
       if (edits !== '') body.appendChild(el('div', 'edits', edits));
+      if (item.kind === 'rect' || item.kind === 'arrow') {
+        body.appendChild(el('div', 'selector', item.kind === 'rect' ? '框选区域' : '箭头批注'));
+      }
       var selector = el('div', 'selector', item.selector || '');
       selector.title = item.selector || '';
       body.appendChild(selector);
@@ -714,6 +1096,11 @@
         if (event.target === remove) return;
         if (item.url && canonicalUrl(item.url) !== canonicalUrl(pageUrl())) {
           toast('这条批注在另一个页面：' + item.url, 3600);
+          return;
+        }
+        if (item.kind === 'rect' || item.kind === 'arrow') {
+          if (!state.mode) setMode(true);
+          openShapeCard(null, null, item);
           return;
         }
         var element = resolveElement(item);
@@ -735,7 +1122,10 @@
   function renderPins() {
     if (!ui.pins) return;
     ui.pins.innerHTML = '';
+    var currentId = state.editingId || (state.selected && state.selected.id) || '';
     state.annotations.forEach(function (item, index) {
+      if (item.id !== currentId) return;
+      if (item.kind === 'rect' || item.kind === 'arrow') return;
       var element = resolveElement(item);
       if (!element) return;
       var rect = element.getBoundingClientRect();
@@ -759,14 +1149,73 @@
     if (pinFrame) return;
     pinFrame = requestAnimationFrame(function () {
       pinFrame = 0;
-      if (state.annotations.length > 0) renderPins();
+      if (state.annotations.length > 0) {
+        renderPins();
+        renderShapes();
+      }
     });
+  }
+
+  function renderShapes() {
+    if (!ui.shapes) return;
+    ui.shapes.innerHTML = '';
+    var scrollX = window.scrollX;
+    var scrollY = window.scrollY;
+    var svgNs = 'http://www.w3.org/2000/svg';
+    var self = state.annotations.slice();
+    var currentId = state.editingId || (state.selected && state.selected.id) || '';
+    if (state.selected && (state.selected.kind === 'rect' || state.selected.kind === 'arrow')
+      && !self.some(function (entry) { return entry.id === state.selected.id; })) {
+      self.push(state.selected);
+    }
+    for (var index = 0; index < self.length; index++) {
+      var item = self[index];
+      if (item.id !== currentId) continue;
+      if (item.kind !== 'rect' && item.kind !== 'arrow') continue;
+      var offsetX = item.scroll ? item.scroll.x : 0;
+      var offsetY = item.scroll ? item.scroll.y : 0;
+      if (item.kind === 'rect' && item.rect) {
+        var left = item.rect.x + offsetX - scrollX;
+        var top = item.rect.y + offsetY - scrollY;
+        if (left + item.rect.w < 0 || top + item.rect.h < 0 || left > window.innerWidth || top > window.innerHeight) continue;
+        var actualIndex = state.annotations.findIndex(function (entry) { return entry.id === item.id; });
+        var number = actualIndex >= 0 ? actualIndex + 1 : state.annotations.length + 1;
+        var box = el('div', 'shape-box');
+        box.style.cssText = 'position:fixed;border:2px solid #f53f3f;border-radius:4px;background:rgba(245,63,63,.08);box-sizing:border-box;left:' + left + 'px;top:' + top + 'px;width:' + item.rect.w + 'px;height:' + item.rect.h + 'px';
+        var badge = el('span', 'shape-badge', String(number));
+        badge.style.cssText = 'position:absolute;left:-9px;top:-9px;width:18px;height:18px;border-radius:50%;background:#f53f3f;color:#fff;font:600 11px/18px -apple-system,sans-serif;text-align:center';
+        box.appendChild(badge);
+        ui.shapes.appendChild(box);
+      } else if (item.kind === 'arrow' && item.arrow) {
+        var x1 = item.arrow.x1 + offsetX - scrollX;
+        var y1 = item.arrow.y1 + offsetY - scrollY;
+        var x2 = item.arrow.x2 + offsetX - scrollX;
+        var y2 = item.arrow.y2 + offsetY - scrollY;
+        if ((x1 < 0 && x2 < 0) || (y1 < 0 && y2 < 0) || (x1 > window.innerWidth && x2 > window.innerWidth) || (y1 > window.innerHeight && y2 > window.innerHeight)) continue;
+        var svg = document.createElementNS(svgNs, 'svg');
+          svg.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;overflow:visible;pointer-events:none';
+        var line = document.createElementNS(svgNs, 'line');
+        line.setAttribute('x1', x1); line.setAttribute('y1', y1);
+        line.setAttribute('x2', x2); line.setAttribute('y2', y2);
+        line.setAttribute('stroke', '#f53f3f'); line.setAttribute('stroke-width', '3');
+        line.setAttribute('stroke-linecap', 'round');
+        var angle = Math.atan2(y2 - y1, x2 - x1);
+        var size = 11;
+        var head = document.createElementNS(svgNs, 'polygon');
+        head.setAttribute('points', x2 + ',' + y2 + ' ' + (x2 - size * Math.cos(angle - Math.PI / 6)) + ',' + (y2 - size * Math.sin(angle - Math.PI / 6)) + ' ' + (x2 - size * Math.cos(angle + Math.PI / 6)) + ',' + (y2 - size * Math.sin(angle + Math.PI / 6)));
+        head.setAttribute('fill', '#f53f3f');
+        svg.appendChild(line);
+        svg.appendChild(head);
+        ui.shapes.appendChild(svg);
+      }
+    }
   }
 
   function renderAll() {
     renderCount();
     renderList();
     renderPins();
+    renderShapes();
   }
 
   function applyAll() {
@@ -789,6 +1238,12 @@
 
   function onPointerMove(event) {
     if (!state.mode) return;
+    if (state.drag) {
+      state.drag.x2 = event.clientX;
+      state.drag.y2 = event.clientY;
+      drawDragPreview();
+      return;
+    }
     var path = event.composedPath ? event.composedPath() : null;
     if (pathTouchesOurUi(path)) return;
     var target = document.elementFromPoint(event.clientX, event.clientY);
@@ -804,12 +1259,68 @@
     if (!state.mode) return;
     var path = event.composedPath ? event.composedPath() : null;
     if (pathTouchesOurUi(path)) return;
+    if (state.arrowStart) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (state.tool !== 'element' && !(ui.card && !ui.card.hidden)) {
+      state.drag = {
+        tool: state.tool,
+        x1: event.clientX,
+        y1: event.clientY,
+        x2: event.clientX,
+        y2: event.clientY,
+      };
+      hideHighlight();
+      drawDragPreview();
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     event.preventDefault();
     event.stopImmediatePropagation();
   }
 
+  function onPointerUp() {
+    if (!state.drag) return;
+    var drag = state.drag;
+    cancelDrag();
+    finishShape(drag);
+  }
+
   function onClick(event) {
     if (!state.mode) return;
+    if (state.drag) {
+      var drag = state.drag;
+      cancelDrag();
+      finishShape(drag);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (state.arrowStart && state.tool === 'arrow') {
+      if (Date.now() - state.arrowStartAt < 350) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      var start = state.arrowStart;
+      state.arrowStart = null;
+      state.arrowStartAt = 0;
+      var scroll = { x: window.scrollX, y: window.scrollY };
+      var endTarget = document.elementFromPoint(event.clientX, event.clientY);
+      openShapeCard({
+        kind: 'arrow',
+        rect: { x: Math.min(start.x, event.clientX) + scroll.x, y: Math.min(start.y, event.clientY) + scroll.y, w: Math.abs(event.clientX - start.x), h: Math.abs(event.clientY - start.y) },
+        arrow: { x1: start.x + scroll.x, y1: start.y + scroll.y, x2: event.clientX + scroll.x, y2: event.clientY + scroll.y },
+        scroll: scroll,
+      }, endTarget && !isOurNode(endTarget) && endTarget !== document.documentElement && endTarget !== document.body ? endTarget : null);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (state.tool !== 'element') return;
     var path = event.composedPath ? event.composedPath() : null;
     if (pathTouchesOurUi(path)) return;
     event.preventDefault();
@@ -830,6 +1341,15 @@
       return;
     }
     if (event.key !== 'Escape') return;
+    if (state.drag) {
+      cancelDrag();
+      return;
+    }
+    if (state.arrowStart) {
+      state.arrowStart = null;
+      toast('已取消箭头');
+      return;
+    }
     if (ui.card && !ui.card.hidden) {
       cancelCard();
       return;
@@ -894,8 +1414,12 @@
       if (prop === 'fontFamily' || prop === 'fontWeight') applyControl(prop, target.value);
     });
     window.addEventListener('mousemove', onPointerMove, true);
+    window.addEventListener('pointermove', onPointerMove, true);
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('mousedown', onPointerDown, true);
+    window.addEventListener('mouseup', onPointerUp, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerUp, true);
     window.addEventListener('click', onClick, true);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', schedulePins, true);
@@ -985,18 +1509,88 @@
     return true;
   }
 
+  var maskEl = null;
+
+  function maskableElements() {
+    try {
+      return Array.prototype.slice.call(document.querySelectorAll([
+        'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"])',
+        'textarea',
+        'select',
+        '[contenteditable=""]',
+        '[contenteditable="true"]',
+        '[data-private]',
+        '[data-visual-edit-private]',
+      ].join(',')));
+    } catch (error) {
+      return [];
+    }
+  }
+
+  /** Opaque boxes over sensitive widgets, outside the overlay host so `quiet(true)` keeps them. */
+  function applyPrivacyMask(target) {
+    removePrivacyMask();
+    if (!state.privacy) return;
+    var body = document.body || document.documentElement;
+    if (!body) return;
+    var layer = document.createElement('div');
+    layer.id = '__dsh_annotate_mask__';
+    layer.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none';
+    maskableElements().forEach(function (element) {
+      if (!element || element === target) return;
+      if (target && (element.contains(target) || target.contains(element))) return;
+      var rect = element.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return;
+      var computed = window.getComputedStyle(element);
+      if (computed.visibility === 'hidden' || computed.display === 'none' || parseFloat(computed.opacity || '1') === 0) return;
+      var box = document.createElement('div');
+      box.style.cssText = 'position:fixed;left:' + Math.max(0, rect.left) + 'px;top:' + Math.max(0, rect.top) + 'px;width:' + rect.width + 'px;height:' + rect.height + 'px;background:#111827;border:1px solid #111827;border-radius:3px;box-sizing:border-box';
+      layer.appendChild(box);
+    });
+    if (layer.childNodes.length === 0) return;
+    body.appendChild(layer);
+    maskEl = layer;
+  }
+
+  function removePrivacyMask() {
+    if (maskEl && maskEl.parentNode) {
+      try { maskEl.parentNode.removeChild(maskEl); } catch (error) {}
+    }
+    maskEl = null;
+  }
+
   var markEl = null;
 
   /** Scroll to the annotation and draw a red box in the page for a full screenshot. */
-  function highlight(id) {
-    var item = null;
-    for (var index = 0; index < state.annotations.length; index++) {
-      if (state.annotations[index].id === id) { item = state.annotations[index]; break; }
+  function highlight(idOrItem) {
+    var item = idOrItem && typeof idOrItem === 'object' ? idOrItem : null;
+    if (item === null) {
+      for (var index = 0; index < state.annotations.length; index++) {
+        if (state.annotations[index].id === idOrItem) { item = state.annotations[index]; break; }
+      }
     }
     if (item === null) return false;
+    if (item.kind === 'rect' || item.kind === 'arrow') return drawShapeMark(item);
     var el = resolveElement(item);
-    if (!el) return false;
+    if (!el) {
+      // The source changed and the selector no longer matches: mark the recorded rect instead.
+      var fallback = item.rect;
+      if (!fallback || !(fallback.w > 0) || !(fallback.h > 0)) return false;
+      if (!markEl) {
+        markEl = document.createElement('div');
+        markEl.id = '__dsh_annotate_mark__';
+        markEl.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;border:3px solid #f53f3f;border-radius:5px;background:rgba(245,63,63,.10);box-shadow:0 0 0 1px rgba(255,255,255,.8);display:none';
+        (document.body || document.documentElement).appendChild(markEl);
+      }
+      markEl.style.left = Math.max(0, fallback.x - 4) + 'px';
+      markEl.style.top = Math.max(0, fallback.y - 4) + 'px';
+      markEl.style.width = Math.max(8, fallback.w + 8) + 'px';
+      markEl.style.height = Math.max(8, fallback.h + 8) + 'px';
+      markEl.style.display = 'block';
+      return true;
+    }
     try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (error) { try { el.scrollIntoView(); } catch (error2) {} }
+    applyPrivacyMask(el);
     var rect = el.getBoundingClientRect();
     if (!markEl) {
       markEl = document.createElement('div');
@@ -1014,6 +1608,8 @@
 
   function clearHighlight() {
     if (markEl) markEl.style.display = 'none';
+    removePrivacyMask();
+    removeShapeMark();
   }
 
   window.__dshAnnotate = {
@@ -1029,6 +1625,17 @@
     quiet: quiet,
     highlight: highlight,
     clearHighlight: clearHighlight,
+    fingerprint: function (idOrItem) {
+      if (idOrItem && typeof idOrItem === 'object') return fingerprintOf(idOrItem);
+      for (var index = 0; index < state.annotations.length; index++) {
+        if (state.annotations[index].id === idOrItem) return fingerprintOf(state.annotations[index]);
+      }
+      return '';
+    },
+    reset: function () { state.annotations = []; renderAll(); return true; },
+    mode: function () { return state.mode; },
+    exit: function () { setMode(false); return true; },
+    notify: function (message) { toast(String(message || ''), 3200); },
     enter: function () { setMode(true); return true; },
   };
 
